@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Explorador de Dados</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+:root{--bg:#f7f7f5;--card:#fff;--tx:#1f2328;--mut:#6b7280;--bd:#e2e2dd;--a:#2563eb}
+@media(prefers-color-scheme:dark){:root{--bg:#111315;--card:#1b1e21;--tx:#e8e8e6;--mut:#9aa0a6;--bd:#2d3135;--a:#60a5fa}}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--tx);line-height:1.5}
+main{max-width:1000px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.5rem;margin:0 0 4px}
+p.sub{color:var(--mut);margin:0 0 20px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin-bottom:16px}
+#drop{border:2px dashed var(--bd);text-align:center;padding:28px;cursor:pointer;color:var(--mut)}
+#drop.over{border-color:var(--a);color:var(--a)}
+button,select{font:inherit;color:var(--tx);background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:6px 10px}
+button{cursor:pointer}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.row+.row{margin-top:12px}
+label{display:block;font-size:.8rem;color:var(--mut);margin-bottom:4px}
+select{width:100%}
+.chart{position:relative;height:440px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+.hidden{display:none!important}
+.note{font-size:.85rem;color:var(--mut);margin:0 0 8px}
+.note button{padding:1px 8px;font-size:.8rem;margin-left:6px}
+.tw{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:.88rem;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--bd);white-space:nowrap}
+th{color:var(--mut);font-weight:500}
+td.eq{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem}
+</style>
+</head>
+<body>
+<main>
+<h1>Explorador de Dados</h1>
+<p class="sub">Carregue um CSV numérico, escolha as colunas, agrupe por categoria e ajuste curvas de regressão. Tudo roda no seu navegador.</p>
+
+<div class="card" id="drop">
+  Arraste um arquivo CSV aqui ou clique para escolher
+  <input type="file" id="file" accept=".csv,.txt,.tsv" class="hidden">
+  <div style="margin-top:10px"><button id="demo" type="button">Usar dados de exemplo</button></div>
+</div>
+
+<div id="app" class="hidden">
+  <div class="card">
+    <div class="row">
+      <div><label for="cx">Eixo X</label><select id="cx"></select></div>
+      <div><label for="cy">Eixo Y</label><select id="cy"></select></div>
+      <div><label for="cg">Agrupar por</label><select id="cg"></select></div>
+      <div><label for="mode">Tipo</label>
+        <select id="mode"><option value="scatter">Dispersão</option><option value="line">Linha</option><option value="both">Linha + pontos</option></select></div>
+    </div>
+    <div class="row">
+      <div><label for="sx">Escala de X</label><select id="sx"><option value="linear">Linear</option><option value="log">Logarítmica</option></select></div>
+      <div><label for="sy">Escala de Y</label><select id="sy"><option value="linear">Linear</option><option value="log">Logarítmica</option></select></div>
+      <div><label for="fit">Regressão</label>
+        <select id="fit"><option value="none">Nenhuma</option><option value="linear">Linear</option><option value="poly">Polinomial</option>
+        <option value="exp">Exponencial (a·e^(bx))</option><option value="log">Logarítmica (a + b·ln x)</option><option value="pow">Potência (a·x^b)</option></select></div>
+      <div id="degwrap" class="hidden"><label for="deg">Grau do polinômio</label>
+        <select id="deg"><option>2</option><option selected>3</option><option>4</option><option>5</option></select></div>
+    </div>
+  </div>
+  <div id="notes"></div>
+  <div class="card"><div class="chart"><canvas id="cv"></canvas></div></div>
+  <div class="card tw" id="stats"></div>
+</div>
+</main>
+
+<script id="logic">
+// ---------- leitura do CSV ----------
+const MAXG = 30, MISS = /^(|na|nan|null|n\/a|-|\.)$/i;
+function splitLine(line, d){
+  const out = []; let cur = '', q = false;
+  for (const c of line){
+    if (c === '"') q = !q;
+    else if (c === d && !q){ out.push(cur); cur = ''; }
+    else cur += c;
+  }
+  out.push(cur); return out;
+}
+function detectDelim(lines){
+  let best = ',', bs = -1;
+  for (const d of [',', ';', '\t']){
+    const s = Math.min(...lines.slice(0, 8).map(l => splitLine(l, d).length));
+    if (s > bs){ bs = s; best = d; }
+  }
+  return best;
+}
+function toNum(s, dc){
+  s = s.trim().replace(/\s/g, '');
+  if (MISS.test(s)) return NaN;
+  s = dc ? s.replace(/\./g, '').replace(',', '.') : s.replace(/(\d),(?=\d{3}(?:\D|$))/g, '$1');
+  return /^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(s) ? +s : NaN;
+}
+function parseCSV(text, keepIndex){
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim());
+  if (lines.length < 3) throw new Error('Arquivo com poucas linhas.');
+  const d = detectDelim(lines);
+  const rows = lines.map(l => splitLine(l, d).map(c => c.trim()));
+  const head = rows.shift();
+  const dc = rows.some(r => r.some(c => /^[-+]?\d*,\d+$/.test(c) && !/^[-+]?\d{1,3}(,\d{3})+$/.test(c)));
+  const cols = {}, ignored = [];
+  head.forEach((h, i) => {
+    const raw = rows.map(r => r[i] ?? '');
+    const filled = raw.filter(v => !MISS.test(v));
+    if (!filled.length) return;
+    let name = h || 'coluna ' + (i + 1);
+    while (cols[name]) name += '_2';
+    const num = raw.map(v => toNum(v, dc));
+    const isNum = num.filter(v => !isNaN(v)).length / filled.length >= 0.9;
+    if (isNum && !keepIndex && (i === 0 || !h) && (num[0] === 0 || num[0] === 1) && num.every((v, k) => v === k + num[0])){
+      ignored.push(name); return;
+    }
+    cols[name] = {kind: isNum ? 'num' : 'text', num, raw};
+  });
+  const names = Object.keys(cols);
+  if (names.filter(n => cols[n].kind === 'num').length < 2) throw new Error('É preciso ter ao menos 2 colunas numéricas.');
+  return {cols, names, ignored, n: rows.length, delim: d, dc};
+}
+
+// ---------- grupos e séries ----------
+function groupKeys(col){
+  const first = new Map();
+  col.raw.forEach((v, i) => { if (!MISS.test(v) && !first.has(v)) first.set(v, i); });
+  const keys = [...first.keys()];
+  if (col.kind === 'num') keys.sort((a, b) => col.num[first.get(a)] - col.num[first.get(b)]);
+  return keys;
+}
+function isGroupable(col, n){
+  const k = new Set(col.raw.filter(v => !MISS.test(v))).size;
+  return k >= 2 && k <= Math.min(MAXG, n / 2);
+}
+function buildSeries(cx, cy, gcol, sx, sy, fallbackName){
+  const keys = gcol ? groupKeys(gcol) : [''];
+  const map = new Map(keys.map(k => [k, []]));
+  let omitted = 0;
+  cx.num.forEach((x, i) => {
+    const y = cy.num[i];
+    if (isNaN(x) || isNaN(y)) return;
+    if ((sx === 'log' && x <= 0) || (sy === 'log' && y <= 0)){ omitted++; return; }
+    const k = gcol ? gcol.raw[i] : '';
+    if (map.has(k)) map.get(k).push({x, y});
+  });
+  return {series: keys.map(k => ({name: k || fallbackName, pts: map.get(k)})).filter(s => s.pts.length), omitted};
+}
+
+// ---------- estatística e ajustes ----------
+const g = v => Math.abs(v) >= 1e9 || (v !== 0 && Math.abs(v) < 1e-6) ? v.toExponential(2)
+  : v.toLocaleString('pt-BR', {maximumSignificantDigits: 4});
+function pearson(pts){
+  const n = pts.length; if (n < 3) return null;
+  const mx = pts.reduce((s, p) => s + p.x, 0) / n, my = pts.reduce((s, p) => s + p.y, 0) / n;
+  let sxx = 0, syy = 0, sxy = 0;
+  pts.forEach(p => { sxx += (p.x - mx) ** 2; syy += (p.y - my) ** 2; sxy += (p.x - mx) * (p.y - my); });
+  return sxx && syy ? sxy / Math.sqrt(sxx * syy) : null;
+}
+function solve(A, b){
+  const n = b.length;
+  for (let i = 0; i < n; i++){
+    let p = i;
+    for (let r = i + 1; r < n; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r;
+    if (Math.abs(A[p][i]) < 1e-12) return null;
+    [A[i], A[p]] = [A[p], A[i]]; [b[i], b[p]] = [b[p], b[i]];
+    for (let r = i + 1; r < n; r++){
+      const f = A[r][i] / A[i][i];
+      for (let c = i; c < n; c++) A[r][c] -= f * A[i][c];
+      b[r] -= f * b[i];
+    }
+  }
+  const x = Array(n).fill(0);
+  for (let i = n - 1; i >= 0; i--){
+    let s = b[i]; for (let c = i + 1; c < n; c++) s -= A[i][c] * x[c];
+    x[i] = s / A[i][i];
+  }
+  return x;
+}
+// mínimos quadrados polinomial (x padronizado para estabilidade); c[k] = coeficiente de x^k
+function polyFit(xs, ys, deg){
+  const n = xs.length, m = xs.reduce((a, v) => a + v, 0) / n;
+  const s = Math.sqrt(xs.reduce((a, v) => a + (v - m) ** 2, 0) / n);
+  if (!s) return null;
+  const k = deg + 1, pw = Array(2 * k - 1).fill(0), by = Array(k).fill(0);
+  xs.forEach((x, i) => {
+    const t = (x - m) / s; let p = 1;
+    for (let j = 0; j < 2 * k - 1; j++){ pw[j] += p; if (j < k) by[j] += p * ys[i]; p *= t; }
+  });
+  const A = Array.from({length: k}, (_, i) => Array.from({length: k}, (_, j) => pw[i + j]));
+  const ct = solve(A, by); if (!ct) return null;
+  const pred = x => { const t = (x - m) / s; return ct.reduceRight((a, c) => a * t + c, 0); };
+  const c = Array(k).fill(0); let pk = [1];
+  for (let j = 0; j < k; j++){
+    pk.forEach((v, i) => c[i] += ct[j] * v);
+    const nk = Array(pk.length + 1).fill(0);
+    pk.forEach((v, i) => { nk[i] += v * (-m / s); nk[i + 1] += v / s; });
+    pk = nk;
+  }
+  return {c, pred};
+}
+function polyEq(c){
+  let s = '';
+  for (let k = c.length - 1; k >= 0; k--){
+    const v = c[k]; if (v === 0 && c.length > 1) continue;
+    const t = g(Math.abs(v)) + (k ? '·x' + (k > 1 ? '^' + k : '') : '');
+    s += s ? (v < 0 ? ' − ' : ' + ') + t : (v < 0 ? '−' : '') + t;
+  }
+  return 'y = ' + s;
+}
+function fitModel(pts, model, deg){
+  let P = pts;
+  if (model === 'exp') P = pts.filter(p => p.y > 0);
+  if (model === 'log') P = pts.filter(p => p.x > 0);
+  if (model === 'pow') P = pts.filter(p => p.x > 0 && p.y > 0);
+  if (P.length < (model === 'poly' ? deg + 2 : 3)) return null;
+  const xs = P.map(p => p.x), ys = P.map(p => p.y);
+  let pred, eq, f;
+  if (model === 'linear' || model === 'poly'){
+    f = polyFit(xs, ys, model === 'linear' ? 1 : deg); if (!f) return null;
+    pred = f.pred; eq = polyEq(f.c);
+  } else if (model === 'exp'){
+    f = polyFit(xs, ys.map(Math.log), 1); if (!f) return null;
+    const a = Math.exp(f.c[0]), b = f.c[1];
+    pred = x => a * Math.exp(b * x); eq = `y = ${g(a)}·e^(${g(b)}·x)`;
+  } else if (model === 'log'){
+    f = polyFit(xs.map(Math.log), ys, 1); if (!f) return null;
+    const a = f.c[0], b = f.c[1];
+    pred = x => a + b * Math.log(x); eq = `y = ${g(a)} ${b < 0 ? '−' : '+'} ${g(Math.abs(b))}·ln(x)`;
+  } else {
+    f = polyFit(xs.map(Math.log), ys.map(Math.log), 1); if (!f) return null;
+    const a = Math.exp(f.c[0]), b = f.c[1];
+    pred = x => a * Math.pow(x, b); eq = `y = ${g(a)}·x^${g(b)}`;
+  }
+  const my = ys.reduce((a, v) => a + v, 0) / ys.length;
+  const sse = P.reduce((a, p) => a + (p.y - pred(p.x)) ** 2, 0), sst = P.reduce((a, p) => a + (p.y - my) ** 2, 0);
+  return {pred, eq, n: P.length, r2: sst ? 1 - sse / sst : NaN, xmin: Math.min(...xs), xmax: Math.max(...xs)};
+}
+function curve(fit, logx, N = 120){
+  const a = fit.xmin, b = fit.xmax, out = [];
+  if (!(b > a)) return out;
+  for (let i = 0; i < N; i++){
+    const t = i / (N - 1), x = logx ? a * Math.pow(b / a, t) : a + (b - a) * t;
+    out.push({x, y: fit.pred(x)});
+  }
+  return out;
+}
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const dark = window.matchMedia('(prefers-color-scheme: dark)');
+let data = null, rawText = '', chart = null;
+
+function load(text, keepIndex){
+  let p;
+  try { p = parseCSV(text, keepIndex); } catch (err){ alert(err.message); return; }
+  rawText = text; data = p;
+  const nums = p.names.filter(n => p.cols[n].kind === 'num');
+  const opts = l => l.map(n => `<option>${esc(n)}</option>`).join('');
+  $('cx').innerHTML = $('cy').innerHTML = opts(nums);
+  $('cx').value = nums[0]; $('cy').value = nums[1];
+  $('cg').innerHTML = '<option value="">(nenhum)</option>' + opts(p.names.filter(n => isGroupable(p.cols[n], p.n)));
+  $('app').classList.remove('hidden');
+  draw();
+}
+
+function draw(){
+  if (!data) return;
+  const {cols} = data, cx = cols[$('cx').value], cy = cols[$('cy').value], gname = $('cg').value;
+  const sx = $('sx').value, sy = $('sy').value, mode = $('mode').value, model = $('fit').value, deg = +$('deg').value;
+  $('degwrap').classList.toggle('hidden', model !== 'poly');
+  const {series, omitted} = buildSeries(cx, cy, gname ? cols[gname] : null, sx, sy, $('cy').value);
+
+  const datasets = [], rows = [], failed = [];
+  series.forEach((s, i) => {
+    const color = series.length === 1 ? css('--a') : `hsl(${(i * 137.5 + 210) % 360},70%,${(dark.matches ? 62 : 46) + (i % 3 - 1) * 7}%)`;
+    const pts = mode === 'scatter' ? s.pts : s.pts.slice().sort((a, b) => a.x - b.x);
+    datasets.push({label: s.name, data: pts, gid: i, borderColor: color, backgroundColor: color,
+      showLine: mode !== 'scatter', pointRadius: mode === 'line' ? 2 : 3.5, borderWidth: 1.5, tension: 0});
+    const fit = model === 'none' ? null : fitModel(s.pts, model, deg);
+    if (model !== 'none' && !fit) failed.push(s.name);
+    if (fit){
+      const cv = curve(fit, sx === 'log').filter(p => isFinite(p.y) && (sy !== 'log' || p.y > 0));
+      datasets.push({label: 'Ajuste ' + s.name, data: cv, gid: i, isFit: true, borderColor: color, borderDash: [6, 4],
+        showLine: true, pointRadius: 0, pointHoverRadius: 0, borderWidth: 2.5});
+    }
+    rows.push({name: s.name, color, n: s.pts.length, r: pearson(s.pts), fit});
+  });
+
+  const txt = css('--tx'), grid = 'rgba(128,128,128,.2)';
+  const ax = (title, scale) => ({type: scale === 'log' ? 'logarithmic' : 'linear',
+    title: {display: true, text: title + (scale === 'log' ? ' (escala log)' : ''), color: txt}, ticks: {color: txt}, grid: {color: grid}});
+  if (chart) chart.destroy();
+  chart = new Chart($('cv'), {
+    type: 'scatter', data: {datasets},
+    options: {responsive: true, maintainAspectRatio: false, animation: {duration: 250},
+      plugins: {
+        legend: {labels: {color: txt, usePointStyle: true, filter: it => !datasets[it.datasetIndex].isFit},
+          onClick: (e, it, lg) => {
+            const c = lg.chart, gid = datasets[it.datasetIndex].gid, show = !c.isDatasetVisible(it.datasetIndex);
+            datasets.forEach((d, k) => { if (d.gid === gid) c.setDatasetVisibility(k, show); });
+            c.update();
+          }},
+        tooltip: {filter: it => !it.dataset.isFit}},
+      scales: {x: ax($('cx').value, sx), y: ax($('cy').value, sy)}}
+  });
+
+  const notes = [];
+  if (data.ignored.length) notes.push(`Coluna ignorada por ser só numeração de linhas: ${data.ignored.map(esc).join(', ')}. <button id="keep" type="button">Incluir</button>`);
+  if (omitted) notes.push(`${omitted} ponto(s) com valor ≤ 0 omitido(s) por causa da escala logarítmica.`);
+  if (failed.length) notes.push(`Ajuste não calculado para: ${failed.map(esc).join(', ')} (pontos insuficientes ou valores incompatíveis com o modelo).`);
+  $('notes').innerHTML = notes.map(n => `<p class="note">${n}</p>`).join('');
+  if ($('keep')) $('keep').onclick = () => load(rawText, true);
+
+  $('stats').innerHTML = `<table><thead><tr><th>Série</th><th>n</th><th>Correlação (r)</th><th>R² do ajuste</th><th>Equação</th></tr></thead><tbody>` +
+    rows.map(r => `<tr><td><span class="dot" style="background:${r.color}"></span>${esc(r.name)}</td><td>${r.n}</td>
+      <td>${r.r === null ? '—' : g(r.r)}</td><td>${r.fit ? g(r.fit.r2) : '—'}</td><td class="eq">${r.fit ? esc(r.fit.eq) : '—'}</td></tr>`).join('') +
+    '</tbody></table>';
+}
+
+function readFile(file){
+  const rd = new FileReader();
+  rd.onload = e => load(e.target.result);
+  rd.readAsText(file);
+}
+['cx', 'cy', 'cg', 'mode', 'sx', 'sy', 'fit', 'deg'].forEach(id => $(id).addEventListener('change', draw));
+dark.addEventListener('change', draw);
+$('drop').addEventListener('click', e => { if (e.target.id !== 'demo') $('file').click(); });
+$('file').addEventListener('change', e => e.target.files[0] && readFile(e.target.files[0]));
+['dragover', 'dragleave', 'drop'].forEach(ev => $('drop').addEventListener(ev, e => {
+  e.preventDefault(); $('drop').classList.toggle('over', ev === 'dragover');
+  if (ev === 'drop' && e.dataTransfer.files[0]) readFile(e.dataTransfer.files[0]);
+}));
+$('demo').addEventListener('click', () => {
+  let t = 'grupo,tempo,resposta\n';
+  [['A', 8, 3], ['B', 5, 4.5], ['C', 11, 2.2]].forEach(([k, a, b]) => {
+    for (let i = 0; i <= 24; i++) t += `${k},${i},${(a * i * Math.exp(-i / b) + Math.random() * 0.6).toFixed(3)}\n`;
+  });
+  load(t);
+});
+</script>
+</body>
+</html>
